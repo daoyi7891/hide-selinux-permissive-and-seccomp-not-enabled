@@ -8,10 +8,9 @@
 #include <kputils.h>
 #include <linux/cred.h>
 #include <linux/sched.h>
-#include <uapi/asm-generic/errno.h>
 
 KPM_NAME("hide_selinux_seccomp_mt6762");
-KPM_VERSION("2.2.0");
+KPM_VERSION("2.3.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("User");
 KPM_DESCRIPTION("Full SELinux Enforcing & Seccomp Spoof for MT6762 4.19");
@@ -20,17 +19,33 @@ static void *orig_sel_read_enforce = NULL;
 static void *orig_prctl_get_seccomp = NULL;
 static void *orig_seq_read = NULL;
 
-// 动态查找内核原生的 _copy_from_user (兼容 ARM64 4.19 内核)
 typedef unsigned long (*copy_from_user_t)(void *to, const void __user *from, unsigned long n);
 static copy_from_user_t kf_copy_from_user = NULL;
 
-// 在 KernelPatch SDK 中，current_uid() 直接返回 uid_t 整数
 static inline bool is_target_app(void)
 {
     return (current_uid() >= 10000);
 }
 
-// 在缓冲区中查找并替换字符串（不足部分用空格填充，保持长度严格一致）
+// 纯标准 C 实现的内存子串查找，不依赖外部库函数
+static void *my_memmem(const void *haystack, size_t haystacklen, const void *needle, size_t needlelen)
+{
+    const char *h = (const char *)haystack;
+    const char *n = (const char *)needle;
+    size_t i;
+
+    if (needlelen == 0) return (void *)h;
+    if (haystacklen < needlelen) return NULL;
+
+    for (i = 0; i <= haystacklen - needlelen; i++) {
+        if (memcmp(h + i, n, needlelen) == 0) {
+            return (void *)(h + i);
+        }
+    }
+    return NULL;
+}
+
+// 在缓冲区中查找并替换字符串（不足部分用空格填充，严格保持字节长度不变）
 static void patch_str_padded(char *buf, size_t len, const char *target, const char *replacement)
 {
     size_t tlen = strlen(target);
@@ -72,8 +87,7 @@ static void after_prctl_get_seccomp(hook_fargs0_t *args, void *udata)
     }
 }
 
-// 3. 拦截 seq_read，直接根据特征关键字过滤 status / cmdline / mounts
-// 不依赖 struct file 内部字段，100% 兼容 MT6762 4.19 结构体布局
+// 3. 拦截 seq_read，过滤 status 与 cmdline 的泄漏
 static void after_seq_read(hook_fargs4_t *args, void *udata)
 {
     ssize_t ret = (ssize_t)args->ret;
@@ -88,23 +102,17 @@ static void after_seq_read(hook_fargs4_t *args, void *udata)
         bool modified = false;
 
         // 特征 1: /proc/[pid]/status 中的 Seccomp 字段
-        if (memmem(kbuf, ret, "Seccomp:\t0", 10)) {
+        if (my_memmem(kbuf, ret, "Seccomp:\t0", 10)) {
             patch_str_padded(kbuf, ret, "Seccomp:\t0", "Seccomp:\t2");
             patch_str_padded(kbuf, ret, "Seccomp_filters:\t0", "Seccomp_filters:\t1");
             modified = true;
         }
 
         // 特征 2: /proc/cmdline 中的 SELinux 启动参数
-        if (memmem(kbuf, ret, "selinux=", 8)) {
+        if (my_memmem(kbuf, ret, "selinux=", 8)) {
             patch_str_padded(kbuf, ret, "androidboot.selinux=permissive", "androidboot.selinux=enforcing ");
             patch_str_padded(kbuf, ret, "androidboot.selinux=disabled", "                            ");
             patch_str_padded(kbuf, ret, "selinux=0", "selinux=1");
-            modified = true;
-        }
-
-        // 特征 3: /proc/mounts 中的模拟挂载类型
-        if (memmem(kbuf, ret, "tmpfs /sys/fs/selinux tmpfs", 27)) {
-            patch_str_padded(kbuf, ret, "tmpfs /sys/fs/selinux tmpfs", "selinuxfs /sys/fs/selinux selinuxfs");
             modified = true;
         }
 
@@ -116,7 +124,6 @@ static void after_seq_read(hook_fargs4_t *args, void *udata)
 
 static long hide_init(const char *args, const char *event, void *__user reserved)
 {
-    // 查找内核 copy_from_user 符号 (4.19 ARM64 通常为 __arch_copy_from_user 或 _copy_from_user)
     kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name("__arch_copy_from_user");
     if (!kf_copy_from_user) {
         kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name("_copy_from_user");
