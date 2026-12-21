@@ -1,0 +1,1 @@
+由daoyi7891制作,为了隐藏一台源码被严重魔改以至于selinux及seccomp无法开启的设备的selinux状态
