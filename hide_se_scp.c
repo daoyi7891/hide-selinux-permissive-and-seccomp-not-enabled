@@ -4,12 +4,14 @@
 #include <kallsyms.h>
 #include <hook.h>
 #include <kputils.h>
+#include <linux/cred.h>
+#include <linux/sched.h>
 
 KPM_NAME("hide_selinux_seccomp");
-KPM_VERSION("5.1.0");
+KPM_VERSION("5.2.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("User");
-KPM_DESCRIPTION("Spoof SELinux Enforcing & Seccomp Filter for MT6762");
+KPM_DESCRIPTION("Spoof SELinux Enforcing & Seccomp Filter (UID >= 1000)");
 
 static void *orig_sel_read_enforce = 0;
 static void *orig_prctl_get_seccomp = 0;
@@ -18,7 +20,13 @@ static void *orig_seq_read = 0;
 typedef unsigned long (*copy_from_user_t)(void *to, const void *from, unsigned long n);
 static copy_from_user_t kf_copy_from_user = 0;
 
-// 提供全局 memset 与 memcpy，吸收 GCC 自动生成的隐式调用，消除 UND memset
+// 仅对 UID >= 1000 的进程生效（排除 root 0 与内核线程）
+static inline int is_target_process(void)
+{
+    return (current_uid() >= 1000);
+}
+
+// 提供全局 memset 与 memcpy，吸收 GCC 自动生成的隐式调用，防止加载报 -1
 void *memset(void *s, int c, unsigned long n)
 {
     unsigned char *p = (unsigned char *)s;
@@ -94,7 +102,7 @@ static void after_sel_read_enforce(hook_fargs4_t *args, void *udata)
     long ret = (long)args->ret;
     void *buf = (void *)args->arg1;
 
-    if (ret > 0 && buf && kf_copy_from_user) {
+    if (ret > 0 && buf && kf_copy_from_user && is_target_process()) {
         char kbuf[4];
         kbuf[0] = 0;
         if (kf_copy_from_user(kbuf, buf, 1) == 0 && kbuf[0] == '0') {
@@ -106,7 +114,7 @@ static void after_sel_read_enforce(hook_fargs4_t *args, void *udata)
 
 static void after_prctl_get_seccomp(hook_fargs0_t *args, void *udata)
 {
-    if ((int)args->ret == 0) {
+    if ((int)args->ret == 0 && is_target_process()) {
         args->ret = 2;
     }
 }
@@ -117,7 +125,7 @@ static void after_seq_read(hook_fargs4_t *args, void *udata)
     char *ubuf = (char *)args->arg1;
     long offset = 0;
 
-    if (ret <= 0 || ret > 8192 || !ubuf || !kf_copy_from_user) {
+    if (ret <= 0 || ret > 8192 || !ubuf || !kf_copy_from_user || !is_target_process()) {
         return;
     }
 
