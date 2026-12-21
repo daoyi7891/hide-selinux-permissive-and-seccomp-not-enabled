@@ -6,13 +6,12 @@
 #include <kputils.h>
 #include <linux/cred.h>
 #include <linux/sched.h>
-#include <kpmalloc.h>
 
 KPM_NAME("hide_selinux_seccomp");
-KPM_VERSION("2.5.0");
+KPM_VERSION("3.0.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("User");
-KPM_DESCRIPTION("SELinux Enforcing & Seccomp Spoof for MT6762 4.19");
+KPM_DESCRIPTION("Zero-reloc SELinux & Seccomp Hide for MT6762");
 
 static void *orig_sel_read_enforce = NULL;
 static void *orig_prctl_get_seccomp = NULL;
@@ -94,6 +93,7 @@ static void patch_str_padded(char *buf, size_t len, const char *target, const ch
     }
 }
 
+// 1. 拦截 /sys/fs/selinux/enforce -> 返回 '1'
 static void after_sel_read_enforce(hook_fargs4_t *args, void *udata)
 {
     ssize_t ret = (ssize_t)args->ret;
@@ -108,6 +108,7 @@ static void after_sel_read_enforce(hook_fargs4_t *args, void *udata)
     }
 }
 
+// 2. 拦截 prctl(PR_GET_SECCOMP) -> 返回 2
 static void after_prctl_get_seccomp(hook_fargs0_t *args, void *udata)
 {
     if ((int)args->ret == 0 && is_target_app()) {
@@ -115,61 +116,84 @@ static void after_prctl_get_seccomp(hook_fargs0_t *args, void *udata)
     }
 }
 
+// 3. 拦截 seq_read，按 512 字节安全分块过滤，避免大栈帧与堆分配
 static void after_seq_read(hook_fargs4_t *args, void *udata)
 {
     ssize_t ret = (ssize_t)args->ret;
     char __user *ubuf = (char __user *)args->arg1;
-    char *kbuf = NULL;
+    ssize_t offset = 0;
 
-    if (ret <= 0 || ret > 4096 || !ubuf || !is_target_app() || !kf_copy_from_user) {
+    if (ret <= 0 || ret > 8192 || !ubuf || !is_target_app() || !kf_copy_from_user) {
         return;
     }
 
-    kbuf = (char *)kp_malloc(ret);
-    if (!kbuf) return;
+    // 局部字符数组，避免 .rodata 重定位
+    char s_sec[] = "Seccomp:\t0";
+    char r_sec[] = "Seccomp:\t2";
+    char s_flt[] = "Seccomp_filters:\t0";
+    char r_flt[] = "Seccomp_filters:\t1";
+    char s_sel[] = "selinux=";
+    char s_perm[] = "androidboot.selinux=permissive";
+    char r_perm[] = "androidboot.selinux=enforcing ";
+    char s_dis[]  = "androidboot.selinux=disabled";
+    char r_dis[]  = "                            ";
+    char s_s0[]   = "selinux=0";
+    char r_s0[]   = "selinux=1";
 
-    if (kf_copy_from_user(kbuf, ubuf, ret) == 0) {
-        bool modified = false;
+    while (offset < ret) {
+        size_t chunk = (ret - offset > 512) ? 512 : (size_t)(ret - offset);
+        char kbuf[512];
 
-        if (my_memmem(kbuf, ret, "Seccomp:\t0", 10)) {
-            patch_str_padded(kbuf, ret, "Seccomp:\t0", "Seccomp:\t2");
-            patch_str_padded(kbuf, ret, "Seccomp_filters:\t0", "Seccomp_filters:\t1");
-            modified = true;
+        if (kf_copy_from_user(kbuf, ubuf + offset, chunk) == 0) {
+            bool modified = false;
+
+            if (my_memmem(kbuf, chunk, s_sec, 10)) {
+                patch_str_padded(kbuf, chunk, s_sec, r_sec);
+                patch_str_padded(kbuf, chunk, s_flt, r_flt);
+                modified = true;
+            }
+
+            if (my_memmem(kbuf, chunk, s_sel, 8)) {
+                patch_str_padded(kbuf, chunk, s_perm, r_perm);
+                patch_str_padded(kbuf, chunk, s_dis, r_dis);
+                patch_str_padded(kbuf, chunk, s_s0, r_s0);
+                modified = true;
+            }
+
+            if (modified) {
+                compat_copy_to_user(ubuf + offset, kbuf, chunk);
+            }
         }
-
-        if (my_memmem(kbuf, ret, "selinux=", 8)) {
-            patch_str_padded(kbuf, ret, "androidboot.selinux=permissive", "androidboot.selinux=enforcing ");
-            patch_str_padded(kbuf, ret, "androidboot.selinux=disabled", "                            ");
-            patch_str_padded(kbuf, ret, "selinux=0", "selinux=1");
-            modified = true;
-        }
-
-        if (modified) {
-            compat_copy_to_user(ubuf, kbuf, ret);
-        }
+        // 向前步进 480 字节（保留 32 字节重叠窗口，防止关键字刚好跨块被切断）
+        if (offset + 512 >= ret) break;
+        offset += 480;
     }
-
-    kp_free(kbuf);
 }
 
 static long hide_init(const char *args, const char *event, void *__user reserved)
 {
-    kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name("__arch_copy_from_user");
+    char sym_cfu1[] = "__arch_copy_from_user";
+    char sym_cfu2[] = "_copy_from_user";
+    char sym_sel[]  = "sel_read_enforce";
+    char sym_scp[]  = "prctl_get_seccomp";
+    char sym_seq[]  = "seq_read";
+
+    kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name(sym_cfu1);
     if (!kf_copy_from_user) {
-        kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name("_copy_from_user");
+        kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name(sym_cfu2);
     }
 
-    orig_sel_read_enforce = (void *)kallsyms_lookup_name("sel_read_enforce");
+    orig_sel_read_enforce = (void *)kallsyms_lookup_name(sym_sel);
     if (orig_sel_read_enforce) {
         hook_wrap4(orig_sel_read_enforce, NULL, after_sel_read_enforce, NULL);
     }
 
-    orig_prctl_get_seccomp = (void *)kallsyms_lookup_name("prctl_get_seccomp");
+    orig_prctl_get_seccomp = (void *)kallsyms_lookup_name(sym_scp);
     if (orig_prctl_get_seccomp) {
         hook_wrap0(orig_prctl_get_seccomp, NULL, after_prctl_get_seccomp, NULL);
     }
 
-    orig_seq_read = (void *)kallsyms_lookup_name("seq_read");
+    orig_seq_read = (void *)kallsyms_lookup_name(sym_seq);
     if (orig_seq_read) {
         hook_wrap4(orig_seq_read, NULL, after_seq_read, NULL);
     }
