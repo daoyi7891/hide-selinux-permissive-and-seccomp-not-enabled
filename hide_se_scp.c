@@ -8,11 +8,11 @@
 #include <linux/sched.h>
 #include <kpmalloc.h>
 
-KPM_NAME("hide_selinux_seccomp_mt6762");
-KPM_VERSION("2.4.0");
+KPM_NAME("hide_selinux_seccomp");
+KPM_VERSION("2.5.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("User");
-KPM_DESCRIPTION("Zero-dependency SELinux & Seccomp Hide for MT6762 4.19");
+KPM_DESCRIPTION("SELinux Enforcing & Seccomp Spoof for MT6762 4.19");
 
 static void *orig_sel_read_enforce = NULL;
 static void *orig_prctl_get_seccomp = NULL;
@@ -21,7 +21,11 @@ static void *orig_seq_read = NULL;
 typedef unsigned long (*copy_from_user_t)(void *to, const void __user *from, unsigned long n);
 static copy_from_user_t kf_copy_from_user = NULL;
 
-// --- 纯手写基础内存函数，避免内核符号缺失导致加载报 -1 ---
+static inline bool is_target_app(void)
+{
+    return (current_uid() >= 10000);
+}
+
 static size_t my_strlen(const char *s)
 {
     size_t len = 0;
@@ -90,12 +94,6 @@ static void patch_str_padded(char *buf, size_t len, const char *target, const ch
     }
 }
 
-static inline bool is_target_app(void)
-{
-    return (current_uid() >= 10000);
-}
-
-// 1. 拦截 /sys/fs/selinux/enforce 读取 -> 强制返回 '1'
 static void after_sel_read_enforce(hook_fargs4_t *args, void *udata)
 {
     ssize_t ret = (ssize_t)args->ret;
@@ -110,7 +108,6 @@ static void after_sel_read_enforce(hook_fargs4_t *args, void *udata)
     }
 }
 
-// 2. 拦截 prctl(PR_GET_SECCOMP) -> 强制返回 2
 static void after_prctl_get_seccomp(hook_fargs0_t *args, void *udata)
 {
     if ((int)args->ret == 0 && is_target_app()) {
@@ -118,7 +115,6 @@ static void after_prctl_get_seccomp(hook_fargs0_t *args, void *udata)
     }
 }
 
-// 3. 拦截 seq_read，改用动态内存 kp_malloc 避免大栈帧
 static void after_seq_read(hook_fargs4_t *args, void *udata)
 {
     ssize_t ret = (ssize_t)args->ret;
