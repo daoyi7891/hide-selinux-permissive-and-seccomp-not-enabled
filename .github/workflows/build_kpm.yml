@@ -20,7 +20,7 @@ jobs:
 
       - name: Clone KernelPatch SDK
         run: |
-          git clone --depth=1 https://github.com KernelPatch
+          git clone --depth=1 https://github.com／bmax121/KernelPatch.git
 
       - name: Build KPM
         run: |
