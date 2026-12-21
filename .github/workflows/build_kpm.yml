@@ -1,4 +1,4 @@
-name: Build MT6762 KPM 0.13.3
+name: Build MT6762 KPM Official Way
 
 on:
   push:
@@ -7,30 +7,32 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ARM64 cross-compiler
+      - name: Install ARM64 cross-compiler (GCC 11/12)
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
-      - name: Clone KernelPatch 0.13.3 SDK
+      - name: Clone KernelPatch SDK
         run: |
-          git clone --depth=1 --branch 0.13.3 https://github.com/bmax121/KernelPatch.git || \
           git clone --depth=1 https://github.com/bmax121/KernelPatch.git
 
-      - name: Build KPM
+      - name: Build using official demo-hello Makefile
         run: |
-          make KP_DIR=./KernelPatch TARGET_COMPILE=aarch64-linux-gnu-
-          echo "=== 检查生成的 KPM 依赖符号 ==="
-          aarch64-linux-gnu-readelf -sW hide_se_scp.kpm | grep UND || true
+          cp hide_se_scp.c KernelPatch/kpms/demo-hello/hello.c
+          sed -i 's/CFLAGS =/CFLAGS = -fno-plt -fno-pic -fno-pie /g' KernelPatch/kpms/demo-hello/Makefile
+          make -C KernelPatch/kpms/demo-hello TARGET_COMPILE=aarch64-linux-gnu-
+          cp KernelPatch/kpms/demo-hello/demo-hello.kpm hide_se_scp.kpm
+          echo "=== 检查重定位类型 (确保无 310/311/312 GOT 重定位) ==="
+          aarch64-linux-gnu-readelf -rW hide_se_scp.kpm
 
       - name: Upload KPM Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: hide_se_scp_kp0133-kpm
+          name: hide_se_scp_fixed-kpm
           path: hide_se_scp.kpm
