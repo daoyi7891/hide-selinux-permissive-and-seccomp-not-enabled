@@ -1,4 +1,4 @@
-name: Build MT6762 KPM
+name: Build MT6762 KPM 0.13.3
 
 on:
   push:
@@ -18,16 +18,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
-      - name: Clone KernelPatch SDK
+      - name: Clone KernelPatch 0.13.3 SDK
         run: |
-          git clone --depth=1 https://github.com/bmax121/KernelPatch.git
+          git clone --depth=1 --branch 0.13.3 https://github.com KernelPatch || \
+          git clone --depth=1 https://github.com KernelPatch
 
       - name: Build KPM
         run: |
           make KP_DIR=./KernelPatch TARGET_COMPILE=aarch64-linux-gnu-
+          echo "=== 检查生成的 KPM 依赖符号 ==="
+          aarch64-linux-gnu-readelf -sW hide_se_scp.kpm | grep UND || true
 
       - name: Upload KPM Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: hide_se_scp_mt6762-kpm
+          name: hide_se_scp_kp0133-kpm
           path: hide_se_scp.kpm
