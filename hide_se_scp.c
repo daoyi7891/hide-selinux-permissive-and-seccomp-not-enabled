@@ -6,7 +6,7 @@
 #include <kputils.h>
 
 KPM_NAME("hide_selinux_seccomp");
-KPM_VERSION("4.0.0");
+KPM_VERSION("4.1.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("User");
 KPM_DESCRIPTION("Spoof SELinux Enforcing & Seccomp Filter for MT6762");
@@ -16,7 +16,10 @@ static void *orig_prctl_get_seccomp = NULL;
 static void *orig_seq_read = NULL;
 
 typedef unsigned long (*copy_from_user_t)(void *to, const void __user *from, unsigned long n);
+typedef unsigned long (*copy_to_user_t)(void __user *to, const void *from, unsigned long n);
+
 static copy_from_user_t kf_copy_from_user = NULL;
+static copy_to_user_t kf_copy_to_user = NULL;
 
 static size_t my_strlen(const char *s)
 {
@@ -92,11 +95,11 @@ static void after_sel_read_enforce(hook_fargs4_t *args, void *udata)
     ssize_t ret = (ssize_t)args->ret;
     char __user *buf = (char __user *)args->arg1;
 
-    if (ret > 0 && buf && kf_copy_from_user) {
+    if (ret > 0 && buf && kf_copy_from_user && kf_copy_to_user) {
         char kbuf[4] = {0};
         if (kf_copy_from_user(kbuf, buf, 1) == 0 && kbuf[0] == '0') {
             kbuf[0] = '1';
-            compat_copy_to_user(buf, kbuf, 1);
+            kf_copy_to_user(buf, kbuf, 1);
         }
     }
 }
@@ -116,7 +119,7 @@ static void after_seq_read(hook_fargs4_t *args, void *udata)
     char __user *ubuf = (char __user *)args->arg1;
     ssize_t offset = 0;
 
-    if (ret <= 0 || ret > 8192 || !ubuf || !kf_copy_from_user) {
+    if (ret <= 0 || ret > 8192 || !ubuf || !kf_copy_from_user || !kf_copy_to_user) {
         return;
     }
 
@@ -153,7 +156,7 @@ static void after_seq_read(hook_fargs4_t *args, void *udata)
             }
 
             if (modified) {
-                compat_copy_to_user(ubuf + offset, kbuf, chunk);
+                kf_copy_to_user(ubuf + offset, kbuf, chunk);
             }
         }
         if (offset + 512 >= ret) break;
@@ -165,6 +168,8 @@ static long hide_init(const char *args, const char *event, void *__user reserved
 {
     char sym_cfu1[] = "__arch_copy_from_user";
     char sym_cfu2[] = "_copy_from_user";
+    char sym_ctu1[] = "__arch_copy_to_user";
+    char sym_ctu2[] = "_copy_to_user";
     char sym_sel[]  = "sel_read_enforce";
     char sym_scp[]  = "prctl_get_seccomp";
     char sym_seq[]  = "seq_read";
@@ -172,6 +177,11 @@ static long hide_init(const char *args, const char *event, void *__user reserved
     kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name(sym_cfu1);
     if (!kf_copy_from_user) {
         kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name(sym_cfu2);
+    }
+
+    kf_copy_to_user = (copy_to_user_t)kallsyms_lookup_name(sym_ctu1);
+    if (!kf_copy_to_user) {
+        kf_copy_to_user = (copy_to_user_t)kallsyms_lookup_name(sym_ctu2);
     }
 
     orig_sel_read_enforce = (void *)kallsyms_lookup_name(sym_sel);
