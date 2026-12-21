@@ -27,8 +27,8 @@ jobs:
           cp hide_se_scp.c KernelPatch/kpms/demo-hello/hello.c
           sed -i 's/CFLAGS =/CFLAGS = -fno-plt -fno-pic -fno-pie /g' KernelPatch/kpms/demo-hello/Makefile
           make -C KernelPatch/kpms/demo-hello TARGET_COMPILE=aarch64-linux-gnu-
-          cp KernelPatch/kpms/demo-hello/demo-hello.kpm hide_se_scp.kpm
-          echo "=== 检查重定位类型 (确保无 310/311/312 GOT 重定位) ==="
+          cp KernelPatch/kpms/demo-hello/hello.kpm hide_se_scp.kpm
+          echo "=== 检查重定位类型 ==="
           aarch64-linux-gnu-readelf -rW hide_se_scp.kpm
 
       - name: Upload KPM Artifact
