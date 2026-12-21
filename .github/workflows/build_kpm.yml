@@ -13,7 +13,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ARM64 cross-compiler (GCC 11/12)
+      - name: Install ARM64 cross-compiler
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
@@ -22,17 +22,24 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/bmax121/KernelPatch.git
 
-      - name: Build using official demo-hello Makefile
+      - name: Build official demo & hide_se_scp
         run: |
-          cp hide_se_scp.c KernelPatch/kpms/demo-hello/hello.c
-          sed -i 's/CFLAGS =/CFLAGS = -fno-plt -fno-pic -fno-pie /g' KernelPatch/kpms/demo-hello/Makefile
+          mkdir -p out
+          # 1. 先用官方原生参数编译原版 demo-hello 作为对照组
           make -C KernelPatch/kpms/demo-hello TARGET_COMPILE=aarch64-linux-gnu-
-          cp KernelPatch/kpms/demo-hello/hello.kpm hide_se_scp.kpm
-          echo "=== 检查重定位类型 ==="
-          aarch64-linux-gnu-readelf -rW hide_se_scp.kpm
+          cp KernelPatch/kpms/demo-hello/hello.kpm out/official_demo.kpm
+          make -C KernelPatch/kpms/demo-hello clean
 
-      - name: Upload KPM Artifact
+          # 2. 编译我们的零重定位 hide_se_scp.kpm
+          cp hide_se_scp.c KernelPatch/kpms/demo-hello/hello.c
+          make -C KernelPatch/kpms/demo-hello TARGET_COMPILE=aarch64-linux-gnu-
+          cp KernelPatch/kpms/demo-hello/hello.kpm out/hide_se_scp.kpm
+
+          echo "=== 检查 hide_se_scp.kpm 依赖符号 ==="
+          aarch64-linux-gnu-readelf -sW out/hide_se_scp.kpm | grep UND || true
+
+      - name: Upload KPM Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: hide_se_scp_fixed-kpm
-          path: hide_se_scp.kpm
+          name: kpm-builds
+          path: out/*.kpm
