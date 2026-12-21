@@ -27,17 +27,20 @@ jobs:
           mkdir -p out
           export TARGET_COMPILE=aarch64-linux-gnu-
 
-          # 1. 编译官方原版 demo-hello 作为对照组
+          echo "=== 官方 hello.c 源码参考 ==="
+          cat KernelPatch/kpms/demo-hello/hello.c
+
           make -C KernelPatch/kpms/demo-hello
           cp KernelPatch/kpms/demo-hello/hello.kpm out/official_demo.kpm
           make -C KernelPatch/kpms/demo-hello clean
 
-          # 2. 编译零重定位 hide_se_scp.kpm
           cp hide_se_scp.c KernelPatch/kpms/demo-hello/hello.c
           make -C KernelPatch/kpms/demo-hello
           cp KernelPatch/kpms/demo-hello/hello.kpm out/hide_se_scp.kpm
 
-          echo "=== 检查 hide_se_scp.kpm 依赖符号 ==="
+          echo "=== 对比官方与自编的未定义符号 ==="
+          aarch64-linux-gnu-readelf -sW out/official_demo.kpm | grep UND || true
+          echo "---"
           aarch64-linux-gnu-readelf -sW out/hide_se_scp.kpm | grep UND || true
 
       - name: Upload KPM Artifacts
