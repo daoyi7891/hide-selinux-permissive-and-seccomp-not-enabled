@@ -10,7 +10,7 @@
 KPM_NAME("hide_selinux_seccomp");
 KPM_VERSION("5.2.0");
 KPM_LICENSE("GPL v2");
-KPM_AUTHOR("User");
+KPM_AUTHOR("github-daoyi7891");
 KPM_DESCRIPTION("Spoof SELinux Enforcing & Seccomp Filter (UID >= 1000)");
 
 static void *orig_sel_read_enforce = 0;
