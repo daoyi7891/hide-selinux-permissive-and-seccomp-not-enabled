@@ -4,14 +4,12 @@
 #include <kallsyms.h>
 #include <hook.h>
 #include <kputils.h>
-#include <linux/cred.h>
-#include <linux/sched.h>
 
 KPM_NAME("hide_selinux_seccomp");
-KPM_VERSION("3.0.0");
+KPM_VERSION("4.0.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("User");
-KPM_DESCRIPTION("Zero-reloc SELinux & Seccomp Hide for MT6762");
+KPM_DESCRIPTION("Spoof SELinux Enforcing & Seccomp Filter for MT6762");
 
 static void *orig_sel_read_enforce = NULL;
 static void *orig_prctl_get_seccomp = NULL;
@@ -19,11 +17,6 @@ static void *orig_seq_read = NULL;
 
 typedef unsigned long (*copy_from_user_t)(void *to, const void __user *from, unsigned long n);
 static copy_from_user_t kf_copy_from_user = NULL;
-
-static inline bool is_target_app(void)
-{
-    return (current_uid() >= 10000);
-}
 
 static size_t my_strlen(const char *s)
 {
@@ -93,13 +86,13 @@ static void patch_str_padded(char *buf, size_t len, const char *target, const ch
     }
 }
 
-// 1. 拦截 /sys/fs/selinux/enforce -> 返回 '1'
+// 1. 拦截 /sys/fs/selinux/enforce -> 将 '0' (Permissive) 替换为 '1' (Enforcing)
 static void after_sel_read_enforce(hook_fargs4_t *args, void *udata)
 {
     ssize_t ret = (ssize_t)args->ret;
     char __user *buf = (char __user *)args->arg1;
 
-    if (ret > 0 && buf && is_target_app() && kf_copy_from_user) {
+    if (ret > 0 && buf && kf_copy_from_user) {
         char kbuf[4] = {0};
         if (kf_copy_from_user(kbuf, buf, 1) == 0 && kbuf[0] == '0') {
             kbuf[0] = '1';
@@ -108,31 +101,30 @@ static void after_sel_read_enforce(hook_fargs4_t *args, void *udata)
     }
 }
 
-// 2. 拦截 prctl(PR_GET_SECCOMP) -> 返回 2
+// 2. 拦截 prctl(PR_GET_SECCOMP) -> 将 0 (未开启) 替换为 2 (过滤模式)
 static void after_prctl_get_seccomp(hook_fargs0_t *args, void *udata)
 {
-    if ((int)args->ret == 0 && is_target_app()) {
+    if ((int)args->ret == 0) {
         args->ret = 2;
     }
 }
 
-// 3. 拦截 seq_read，按 512 字节安全分块过滤，避免大栈帧与堆分配
+// 3. 拦截 seq_read，过滤 /proc/[pid]/status 与 /proc/cmdline 泄漏
 static void after_seq_read(hook_fargs4_t *args, void *udata)
 {
     ssize_t ret = (ssize_t)args->ret;
     char __user *ubuf = (char __user *)args->arg1;
     ssize_t offset = 0;
 
-    if (ret <= 0 || ret > 8192 || !ubuf || !is_target_app() || !kf_copy_from_user) {
+    if (ret <= 0 || ret > 8192 || !ubuf || !kf_copy_from_user) {
         return;
     }
 
-    // 局部字符数组，避免 .rodata 重定位
-    char s_sec[] = "Seccomp:\t0";
-    char r_sec[] = "Seccomp:\t2";
-    char s_flt[] = "Seccomp_filters:\t0";
-    char r_flt[] = "Seccomp_filters:\t1";
-    char s_sel[] = "selinux=";
+    char s_sec[]  = "Seccomp:\t0";
+    char r_sec[]  = "Seccomp:\t2";
+    char s_flt[]  = "Seccomp_filters:\t0";
+    char r_flt[]  = "Seccomp_filters:\t1";
+    char s_sel[]  = "selinux=";
     char s_perm[] = "androidboot.selinux=permissive";
     char r_perm[] = "androidboot.selinux=enforcing ";
     char s_dis[]  = "androidboot.selinux=disabled";
@@ -164,7 +156,6 @@ static void after_seq_read(hook_fargs4_t *args, void *udata)
                 compat_copy_to_user(ubuf + offset, kbuf, chunk);
             }
         }
-        // 向前步进 480 字节（保留 32 字节重叠窗口，防止关键字刚好跨块被切断）
         if (offset + 512 >= ret) break;
         offset += 480;
     }
