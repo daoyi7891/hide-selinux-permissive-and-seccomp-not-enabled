@@ -9,7 +9,7 @@ LD = $(TARGET_COMPILE)ld
 INCLUDE_DIRS := . include patch/include linux/include linux/arch/arm64/include linux/tools/arch/arm64/include
 INCLUDE_FLAGS := $(foreach dir,$(INCLUDE_DIRS),-I$(KP_DIR)/kernel/$(dir))
 
-CFLAGS := -Wall -O2 -fno-PIC -fno-asynchronous-unwind-tables -fno-stack-protector -fno-common -mgeneral-regs-only $(INCLUDE_FLAGS)
+CFLAGS := -Wall -O2 -fno-PIC -fno-asynchronous-unwind-tables -fno-stack-protector -fno-common -mgeneral-regs-only -mno-outline-atomics $(INCLUDE_FLAGS)
 LDFLAGS := -r
 
 OBJS := hide_se_scp.o
