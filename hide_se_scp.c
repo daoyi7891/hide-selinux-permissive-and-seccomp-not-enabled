@@ -3,9 +3,10 @@
 #include <linux/printk.h>
 #include <kallsyms.h>
 #include <hook.h>
+#include <kputils.h>
 
 KPM_NAME("hide_selinux_seccomp");
-KPM_VERSION("5.0.0");
+KPM_VERSION("5.1.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("User");
 KPM_DESCRIPTION("Spoof SELinux Enforcing & Seccomp Filter for MT6762");
@@ -15,10 +16,25 @@ static void *orig_prctl_get_seccomp = 0;
 static void *orig_seq_read = 0;
 
 typedef unsigned long (*copy_from_user_t)(void *to, const void *from, unsigned long n);
-typedef unsigned long (*copy_to_user_t)(void *to, const void *from, unsigned long n);
-
 static copy_from_user_t kf_copy_from_user = 0;
-static copy_to_user_t kf_copy_to_user = 0;
+
+// 提供全局 memset 与 memcpy，吸收 GCC 自动生成的隐式调用，消除 UND memset
+void *memset(void *s, int c, unsigned long n)
+{
+    unsigned char *p = (unsigned char *)s;
+    unsigned long i;
+    for (i = 0; i < n; i++) p[i] = (unsigned char)c;
+    return s;
+}
+
+void *memcpy(void *dest, const void *src, unsigned long n)
+{
+    unsigned char *d = (unsigned char *)dest;
+    const unsigned char *s = (const unsigned char *)src;
+    unsigned long i;
+    for (i = 0; i < n; i++) d[i] = s[i];
+    return dest;
+}
 
 static unsigned long my_strlen(const char *s)
 {
@@ -36,21 +52,6 @@ static int my_memcmp(const void *s1, const void *s2, unsigned long n)
         if (p1[i] != p2[i]) return (int)p1[i] - (int)p2[i];
     }
     return 0;
-}
-
-static void my_memcpy(void *dest, const void *src, unsigned long n)
-{
-    unsigned char *d = (unsigned char *)dest;
-    const unsigned char *s = (const unsigned char *)src;
-    unsigned long i;
-    for (i = 0; i < n; i++) d[i] = s[i];
-}
-
-static void my_memset(void *s, int c, unsigned long n)
-{
-    unsigned char *p = (unsigned char *)s;
-    unsigned long i;
-    for (i = 0; i < n; i++) p[i] = (unsigned char)c;
 }
 
 static void *my_memmem(const void *haystack, unsigned long haystacklen, const void *needle, unsigned long needlelen)
@@ -80,9 +81,9 @@ static void patch_str_padded(char *buf, unsigned long len, const char *target, c
 
     for (i = 0; i <= len - tlen; i++) {
         if (my_memcmp(buf + i, target, tlen) == 0) {
-            my_memcpy(buf + i, replacement, rlen);
+            memcpy(buf + i, replacement, rlen);
             if (tlen > rlen) {
-                my_memset(buf + i + rlen, ' ', tlen - rlen);
+                memset(buf + i + rlen, ' ', tlen - rlen);
             }
         }
     }
@@ -93,11 +94,12 @@ static void after_sel_read_enforce(hook_fargs4_t *args, void *udata)
     long ret = (long)args->ret;
     void *buf = (void *)args->arg1;
 
-    if (ret > 0 && buf && kf_copy_from_user && kf_copy_to_user) {
-        char kbuf[4] = {0};
+    if (ret > 0 && buf && kf_copy_from_user) {
+        char kbuf[4];
+        kbuf[0] = 0;
         if (kf_copy_from_user(kbuf, buf, 1) == 0 && kbuf[0] == '0') {
             kbuf[0] = '1';
-            kf_copy_to_user(buf, kbuf, 1);
+            compat_copy_to_user(buf, kbuf, 1);
         }
     }
 }
@@ -115,7 +117,7 @@ static void after_seq_read(hook_fargs4_t *args, void *udata)
     char *ubuf = (char *)args->arg1;
     long offset = 0;
 
-    if (ret <= 0 || ret > 8192 || !ubuf || !kf_copy_from_user || !kf_copy_to_user) {
+    if (ret <= 0 || ret > 8192 || !ubuf || !kf_copy_from_user) {
         return;
     }
 
@@ -152,7 +154,7 @@ static void after_seq_read(hook_fargs4_t *args, void *udata)
             }
 
             if (modified) {
-                kf_copy_to_user(ubuf + offset, kbuf, chunk);
+                compat_copy_to_user(ubuf + offset, kbuf, chunk);
             }
         }
         if (offset + 512 >= ret) break;
@@ -164,8 +166,6 @@ static long hide_init(const char *args, const char *event, void *reserved)
 {
     char sym_cfu1[] = "__arch_copy_from_user";
     char sym_cfu2[] = "_copy_from_user";
-    char sym_ctu1[] = "__arch_copy_to_user";
-    char sym_ctu2[] = "_copy_to_user";
     char sym_sel[]  = "sel_read_enforce";
     char sym_scp[]  = "prctl_get_seccomp";
     char sym_seq[]  = "seq_read";
@@ -173,11 +173,6 @@ static long hide_init(const char *args, const char *event, void *reserved)
     kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name(sym_cfu1);
     if (!kf_copy_from_user) {
         kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name(sym_cfu2);
-    }
-
-    kf_copy_to_user = (copy_to_user_t)kallsyms_lookup_name(sym_ctu1);
-    if (!kf_copy_to_user) {
-        kf_copy_to_user = (copy_to_user_t)kallsyms_lookup_name(sym_ctu2);
     }
 
     orig_sel_read_enforce = (void *)kallsyms_lookup_name(sym_sel);
