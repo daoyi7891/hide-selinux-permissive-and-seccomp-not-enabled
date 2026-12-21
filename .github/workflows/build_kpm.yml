@@ -1,0 +1,33 @@
+name: Build MT6762 KPM
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Clone KernelPatch SDK
+        run: |
+          git clone --depth=1 https://github.com KernelPatch
+
+      - name: Build KPM
+        run: |
+          make KP_DIR=./KernelPatch TARGET_COMPILE=aarch64-linux-gnu-
+
+      - name: Upload KPM Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hide_se_scp_mt6762-kpm
+          path: hide_se_scp.kpm
