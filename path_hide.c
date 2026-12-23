@@ -6,10 +6,9 @@
 #include <kputils.h>
 #include <linux/cred.h>
 #include <linux/sched.h>
-#include <kpmalloc.h>
 
 KPM_NAME("path_hide_redirect");
-KPM_VERSION("2.0.0");
+KPM_VERSION("2.1.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("github-daoyi7891");
 KPM_DESCRIPTION("Hide/redirect files & dirs (open/stat/getdents64) with root/noroot switch");
@@ -27,7 +26,6 @@ struct hide_rule {
     char dst_name[96];
 };
 
-// Linux 标准 linux_dirent64 结构体定义
 struct my_linux_dirent64 {
     unsigned long long d_ino;
     long long d_off;
@@ -36,7 +34,6 @@ struct my_linux_dirent64 {
     char d_name[];
 };
 
-// ARM64 pt_regs 前 6 个通用寄存器用于提取系统调用参数
 struct my_pt_regs {
     unsigned long regs[31];
 };
@@ -300,7 +297,7 @@ static void after_do_filp_open(hook_fargs3_t *args, void *udata)
 // ==========================================================
 static void before_vfs_statx(hook_fargs5_t *args, void *udata)
 {
-    const char __user *ufilename = (const char __user *)args->arg1;
+    const char *ufilename = (const char *)args->arg1;
     args->local.data0 = 0;
 
     if (!ufilename || rule_count == 0 || !should_apply_hide() || !kf_copy_from_user) return;
@@ -343,7 +340,7 @@ static void after_vfs_statx(hook_fargs5_t *args, void *udata)
 }
 
 // ==========================================================
-// 3. 挂钩 getdents64：从目录列表中抹除隐藏项或替换重定向名称
+// 3. 挂钩 getdents64：零堆分配原地过滤/替换目录条目
 // ==========================================================
 static void before_getdents64(hook_fargs3_t *args, void *udata)
 {
@@ -361,25 +358,23 @@ args->local.data0 = args->arg1;
 static void after_getdents64(hook_fargs3_t *args, void *udata)
 {
 long ret = (long)args->ret;
-void __user *udirent = (void __user *)args->local.data0;
+char *udirent = (char *)args->local.data0;
 if (ret <= 0 || ret > 65536 || !udirent || rule_count == 0 || !should_apply_hide() || !kf_copy_from_user) {
 return;
 }
-char *kbuf = (char *)kp_malloc((unsigned long)ret);
-if (!kbuf) return;
-char *out_buf = (char *)kp_malloc((unsigned long)ret);
-if (!out_buf) {
-kp_free(kbuf);
-return;
-}
-if (kf_copy_from_user(kbuf, udirent, (unsigned long)ret) == 0) {
 long in_pos = 0;
 long out_pos = 0;
 int modified = 0;
+char entry_buf[512];
 while (in_pos + (long)sizeof(struct my_linux_dirent64) <= ret) {
-struct my_linux_dirent64 *d = (struct my_linux_dirent64 *)(kbuf + in_pos);
+unsigned long to_read = (unsigned long)(ret - in_pos);
+if (to_read > sizeof(entry_buf)) to_read = sizeof(entry_buf);
+if (kf_copy_from_user(entry_buf, udirent + in_pos, to_read) != 0) {
+break;
+}
+struct my_linux_dirent64 *d = (struct my_linux_dirent64 *)entry_buf;
 unsigned short reclen = d->d_reclen;
-if (reclen < sizeof(struct my_linux_dirent64) || in_pos + reclen > ret) {
+if (reclen < sizeof(struct my_linux_dirent64) || reclen > sizeof(entry_buf) || in_pos + reclen > ret) {
 break;
 }
 int action = 0; // 0 = 原样保留, 1 = 抹除隐藏, 2 = 替换新名称
@@ -398,45 +393,41 @@ break;
 }
 }
 if (action == 1) {
-// 彻底隐藏：跳过该条目，不写入 out_buf
+// 彻底隐藏：跳过该条目不写回
 modified = 1;
 } else if (action == 2 && new_name) {
-// 重定向名称：按 8 字节对齐计算新条目长度并写入 out_buf
 unsigned long nlen = my_strlen(new_name);
 unsigned short new_reclen = (unsigned short)((sizeof(struct my_linux_dirent64) + nlen + 1 + 7) & ~7UL);
-if (out_pos + new_reclen <= ret) {
-struct my_linux_dirent64 *od = (struct my_linux_dirent64 *)(out_buf + out_pos);
+if (new_reclen <= sizeof(entry_buf) && out_pos + new_reclen <= ret) {
+char out_entry[512];
+struct my_linux_dirent64 *od = (struct my_linux_dirent64 *)out_entry;
 od->d_ino = d->d_ino;
 od->d_off = d->d_off;
 od->d_reclen = new_reclen;
 od->d_type = d->d_type;
 memset(od->d_name, 0, new_reclen - sizeof(struct my_linux_dirent64));
 memcpy(od->d_name, new_name, nlen);
+compat_copy_to_user(udirent + out_pos, out_entry, new_reclen);
 out_pos += new_reclen;
 modified = 1;
 }
 } else {
-// 原样保留
-if (out_pos + reclen <= ret) {
-memcpy(out_buf + out_pos, d, reclen);
+if (modified && out_pos + reclen <= ret) {
+compat_copy_to_user(udirent + out_pos, entry_buf, reclen);
+}
 out_pos += reclen;
 }
-}
-
 in_pos += reclen;
 }
 if (modified) {
-compat_copy_to_user(udirent, out_buf, (unsigned long)out_pos);
 args->ret = out_pos;
 }
 }
-kp_free(out_buf);
-kp_free(kbuf);
-}
+
 // ==========================================================
 // 4. 控制参数接口 (KPM_CTL0)：支持首行 root/noroot + 多行批量规则
 // ==========================================================
-static long hide_ctl0(const char *args, char *__user out_msg, int outlen)
+static long hide_ctl0(const char *args, char *out_msg, int outlen)
 {
 if (!args) return -1;
 if (my_strcmp(args, "clear") == 0) {
