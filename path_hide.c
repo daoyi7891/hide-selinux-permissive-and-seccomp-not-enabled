@@ -9,10 +9,10 @@
 #include <linux/sched.h>
 
 KPM_NAME("path_hide_redirect");
-KPM_VERSION("7.1.0");
+KPM_VERSION("7.2.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("github-daoyi7891");
-KPM_DESCRIPTION("Pure syscall table hook (zero inline hook) for MT6762");
+KPM_DESCRIPTION("Zero-UND syscall table hook (openat/faccessat/newfstatat)");
 
 #define MAX_RULES 32
 #define MAX_PATH_LEN 256
@@ -238,19 +238,18 @@ static void handle_hide_syscall(hook_fargs4_t *args)
                 args->skip_origin = 1;
                 args->ret = -2; // -ENOENT
             } else {
-                char patched[MAX_PATH_LEN];
+                // compat_copy_to_user 内部带有异常表保护（若目标用户地址在只读段会安全返回非0，不会引起内核崩溃）
                 unsigned long dlen = my_strlen(rules[i].dst_path);
-                my_strcpy(patched, rules[i].dst_path, MAX_PATH_LEN);
-                if (kpath[slen] == '/' && dlen + 1 < MAX_PATH_LEN) {
-                    my_strcpy(patched + dlen, kpath + slen, MAX_PATH_LEN - dlen);
-                }
-                void *ustack_ptr = copy_to_user_stack(patched, my_strlen(patched) + 1);
-                if (ustack_ptr && (long)ustack_ptr > 0) {
-                    // 使用 set_syscall_argn 或直接赋值 args->arg1（兼容 KernelPatch hook_syscalln 包装层）
-                    if (has_syscall_wrapper) {
-                        ((struct pt_regs *)args->arg0)->regs[1] = (uint64_t)ustack_ptr;
-                    } else {
-                        args->arg1 = (uint64_t)ustack_ptr;
+                if (dlen <= slen) {
+                    char patched[MAX_PATH_LEN];
+                    my_strcpy(patched, rules[i].dst_path, MAX_PATH_LEN);
+                    if (kpath[slen] == '/') {
+                        my_strcpy(patched + dlen, kpath + slen, MAX_PATH_LEN - dlen);
+                    }
+                    if (compat_copy_to_user((void *)ufilename, patched, my_strlen(patched) + 1) != 0) {
+                        // 若用户态路径处于只读段导致写入失败，安全退化为隐藏（返回不存在），绝不崩溃
+                        args->skip_origin = 1;
+                        args->ret = -2;
                     }
                 } else {
                     args->skip_origin = 1;
@@ -369,3 +368,4 @@ static long hide_exit(void *reserved)
 
 KPM_INIT(hide_init);
 KPM_CTL0(hide_ctl0);
+KPM_EXIT(hide_exit);
