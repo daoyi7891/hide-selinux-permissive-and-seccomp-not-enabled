@@ -9,10 +9,10 @@
 #include <linux/sched.h>
 
 KPM_NAME("path_hide_redirect");
-KPM_VERSION("6.0.0");
+KPM_VERSION("7.0.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("github-daoyi7891");
-KPM_DESCRIPTION("Read-only user memory safe path hide & redirect");
+KPM_DESCRIPTION("Pure syscall table hook (zero inline hook) for MT6762");
 
 #define MAX_RULES 32
 #define MAX_PATH_LEN 256
@@ -36,7 +36,6 @@ static int hide_for_root = 0;
 static int hooked_openat = 0;
 static int hooked_faccessat = 0;
 static int hooked_newfstatat = 0;
-static void *orig_getname_flags = 0;
 
 typedef unsigned long (*copy_from_user_t)(void *to, const void *from, unsigned long n);
 static copy_from_user_t kf_copy_from_user = 0;
@@ -215,7 +214,7 @@ static void add_single_rule(const char *line)
     }
 }
 
-// 1. 原子拦截 openat / faccessat / newfstatat 的彻底隐藏规则（绝不写入只读用户态指针）
+// 纯系统调用表原子拦截：只读取路径并跳过执行，绝不写入用户态只读页，也绝不修改内核代码
 static void handle_hide_syscall(hook_fargs4_t *args)
 {
     if (rule_count == 0 || !should_apply_hide() || !kf_copy_from_user) return;
@@ -231,13 +230,30 @@ static void handle_hide_syscall(hook_fargs4_t *args)
 
     int i;
     for (i = 0; i < MAX_RULES; i++) {
-        if (!rules[i].active || rules[i].is_redirect) continue;
+        if (!rules[i].active) continue;
 
         unsigned long slen = my_strlen(rules[i].src_path);
         if (my_strcmp(kpath, rules[i].src_path) == 0 ||
             (my_strncmp(kpath, rules[i].src_path, slen) == 0 && kpath[slen] == '/')) {
-            args->skip_origin = 1;
-            args->ret = -2; // -ENOENT
+            if (!rules[i].is_redirect) {
+                args->skip_origin = 1;
+                args->ret = -2; // -ENOENT
+            } else {
+                // 使用 KernelPatch 官方安全的用户栈拷贝函数 copy_to_user_stack 写入重定向路径
+                char patched[MAX_PATH_LEN];
+                unsigned long dlen = my_strlen(rules[i].dst_path);
+                my_strcpy(patched, rules[i].dst_path, MAX_PATH_LEN);
+                if (kpath[slen] == '/' && dlen + 1 < MAX_PATH_LEN) {
+                    my_strcpy(patched + dlen, kpath + slen, MAX_PATH_LEN - dlen);
+                }
+                void *ustack_ptr = copy_to_user_stack(patched, my_strlen(patched) + 1);
+                if (ustack_ptr && (long)ustack_ptr > 0) {
+                    syscall_argn(args, 1) = (uint64_t)ustack_ptr;
+                } else {
+                    args->skip_origin = 1;
+                    args->ret = -2;
+                }
+            }
             break;
         }
     }
@@ -256,42 +272,6 @@ static void before_faccessat(hook_fargs4_t *args, void *udata)
 static void before_newfstatat(hook_fargs4_t *args, void *udata)
 {
     handle_hide_syscall(args);
-}
-
-// 2. 在内核刚分配出可写副本的 getname_flags 返回处处理重定向（安全修改内核可写缓冲区）
-// struct filename *getname_flags(const char __user *filename, int flags, int *empty)
-static void after_getname_flags(hook_fargs3_t *args, void *udata)
-{
-    void *res = (void *)args->ret;
-    // 排除错误指针 (IS_ERR)
-    if (!res || (unsigned long)res >= (unsigned long)-4095L) return;
-    if (rule_count == 0 || !should_apply_hide()) return;
-
-    const char **name_ptr = (const char **)res;
-    char *kname = (char *)(*name_ptr);
-    if (!kname || kname[0] != '/') return;
-
-    int i;
-    for (i = 0; i < MAX_RULES; i++) {
-        if (!rules[i].active || !rules[i].is_redirect) continue;
-
-        unsigned long slen = my_strlen(rules[i].src_path);
-        if (my_strcmp(kname, rules[i].src_path) == 0 ||
-            (my_strncmp(kname, rules[i].src_path, slen) == 0 && kname[slen] == '/')) {
-            unsigned long dlen = my_strlen(rules[i].dst_path);
-            // getname_flags 分配的内核缓冲固定为 PATH_MAX (4096 字节) 可写内存，直接安全覆盖
-            char suffix[MAX_PATH_LEN];
-            suffix[0] = 0;
-            if (kname[slen] == '/') {
-                my_strcpy(suffix, kname + slen, MAX_PATH_LEN);
-            }
-            my_strcpy(kname, rules[i].dst_path, MAX_PATH_LEN);
-            if (suffix[0] != 0 && dlen + 1 < MAX_PATH_LEN) {
-                my_strcpy(kname + dlen, suffix, MAX_PATH_LEN - dlen);
-            }
-            break;
-        }
-    }
 }
 
 static long hide_ctl0(const char *args, char *out_msg, int outlen)
@@ -344,7 +324,6 @@ static long hide_init(const char *args, const char *event, void *reserved)
 
     char sym_cfu1[] = "__arch_copy_from_user";
     char sym_cfu2[] = "_copy_from_user";
-    char sym_gn[]   = "getname_flags";
 
     kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name(sym_cfu1);
     if (!kf_copy_from_user) {
@@ -360,34 +339,31 @@ static long hide_init(const char *args, const char *event, void *reserved)
     if (hook_syscalln(SYS_NEWFSTATAT_NR, 4, before_newfstatat, 0, 0) == HOOK_NO_ERR) {
         hooked_newfstatat = 1;
     }
-    orig_getname_flags = (void *)kallsyms_lookup_name(sym_gn);
-if (orig_getname_flags) {
-hook_wrap(orig_getname_flags, 3, 0, after_getname_flags, 0);
+
+    if (args && args[0]) {
+        hide_ctl0(args, 0, 0);
+    }
+
+    return 0;
 }
-if (args && args[0]) {
-hide_ctl0(args, 0, 0);
-}
-return 0;
-}
+
 static long hide_exit(void *reserved)
 {
-if (hooked_openat) {
-unhook_syscalln(SYS_OPENAT_NR, before_openat, 0);
-hooked_openat = 0;
+    if (hooked_openat) {
+        unhook_syscalln(SYS_OPENAT_NR, before_openat, 0);
+        hooked_openat = 0;
+    }
+    if (hooked_faccessat) {
+        unhook_syscalln(SYS_FACCESSAT_NR, before_faccessat, 0);
+        hooked_faccessat = 0;
+    }
+    if (hooked_newfstatat) {
+        unhook_syscalln(SYS_NEWFSTATAT_NR, before_newfstatat, 0);
+        hooked_newfstatat = 0;
+    }
+    return 0;
 }
-if (hooked_faccessat) {
-unhook_syscalln(SYS_FACCESSAT_NR, before_faccessat, 0);
-hooked_faccessat = 0;
-}
-if (hooked_newfstatat) {
-unhook_syscalln(SYS_NEWFSTATAT_NR, before_newfstatat, 0);
-hooked_newfstatat = 0;
-}
-if (orig_getname_flags) {
-hook_unwrap(orig_getname_flags, 0, after_getname_flags);
-}
-return 0;
-}
+
 KPM_INIT(hide_init);
 KPM_CTL0(hide_ctl0);
 KPM_EXIT(hide_exit);
