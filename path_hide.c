@@ -4,14 +4,12 @@
 #include <kallsyms.h>
 #include <hook.h>
 #include <kputils.h>
-#include <linux/cred.h>
-#include <linux/sched.h>
 
 KPM_NAME("path_hide_redirect");
-KPM_VERSION("13.0.0");
+KPM_VERSION("14.0.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("github-daoyi7891");
-KPM_DESCRIPTION("After-hook only safe ext4_lookup hide for MT6762");
+KPM_DESCRIPTION("Zero-struct-offset safe dir hide for MT6762");
 
 #define MAX_RULES 32
 #define MAX_PATH_LEN 256
@@ -22,16 +20,12 @@ struct hide_rule {
     char src_name[96];
 };
 
-struct my_qstr {
-    unsigned long hash_len;
-    const char *name;
-};
-
 static struct hide_rule rules[MAX_RULES];
 static int rule_count = 0;
-static int hide_for_root = 0;
+static int hide_enabled = 1;
 
-static void *orig_ext4_lookup = 0;
+static void *orig_filldir64 = 0;
+static void *orig_filldir = 0;
 
 void *memset(void *s, int c, unsigned long n)
 {
@@ -66,6 +60,16 @@ static int my_strcmp(const char *s1, const char *s2)
     return *(const unsigned char *)s1 - *(const unsigned char *)s2;
 }
 
+static int my_strncmp(const char *s1, const char *s2, unsigned long n)
+{
+    unsigned long i;
+    for (i = 0; i < n; i++) {
+        if (s1[i] != s2[i]) return (unsigned char)s1[i] - (unsigned char)s2[i];
+        if (s1[i] == 0) return 0;
+    }
+    return 0;
+}
+
 static void my_strcpy(char *dst, const char *src, unsigned long max_len)
 {
     unsigned long i = 0;
@@ -74,12 +78,6 @@ static void my_strcpy(char *dst, const char *src, unsigned long max_len)
         i++;
     }
     dst[i] = 0;
-}
-
-static inline int should_apply_hide(void)
-{
-    if (hide_for_root) return 1;
-    return (current_uid() >= 10000);
 }
 
 static void extract_name(const char *full, char *name_out)
@@ -115,19 +113,7 @@ static void add_single_rule(const char *line)
     p1[j] = 0;
     if (j > 1 && p1[j - 1] == '/') p1[j - 1] = 0;
 
-    char kw_root[] = "root";
-    char kw_noroot[] = "noroot";
     char kw_hide[] = "hide";
-
-    if (my_strcmp(p1, kw_root) == 0) {
-        hide_for_root = 1;
-        return;
-    }
-    if (my_strcmp(p1, kw_noroot) == 0) {
-        hide_for_root = 0;
-        return;
-    }
-
     while (line[i] == ' ' || line[i] == '\t') i++;
     j = 0;
     while (line[i] && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' && j + 1 < 16) {
@@ -161,42 +147,103 @@ static void add_single_rule(const char *line)
     extract_name(p1, rules[slot].src_name);
 }
 
-// 仅使用 after 回调（不使用 skip_origin），与 hide_se_scp.kpm 完全相同的安全机制
-static void after_ext4_lookup(hook_fargs3_t *args, void *udata)
+// filldir64 / filldir 第 2 个参数直接是 const char *name，第 3 个参数直接是 int namlen
+// 完全不解引用任何内核结构体，零偏移风险！
+static void check_filldir(hook_fargs6_t *args)
 {
-    unsigned long dentry_addr = (unsigned long)args->arg1;
-    if (!dentry_addr || rule_count == 0 || !should_apply_hide()) return;
+    if (!hide_enabled || rule_count == 0) return;
 
-    struct my_qstr *qname = (struct my_qstr *)(dentry_addr + 0x20);
-    const char *name = qname->name;
-    if (!name || (unsigned long)name < 0xffffff8000000000UL) return;
+    const char *name = (const char *)args->arg1;
+    int namlen = (int)args->arg2;
+    if (!name || namlen <= 0 || namlen >= 96) return;
 
     int i;
     for (i = 0; i < MAX_RULES; i++) {
         if (!rules[i].active) continue;
-        if (my_strcmp(name, rules[i].src_name) == 0) {
-            // 仅将返回值修改为 ERR_PTR(-ENOENT)，不破坏内核栈帧
-            args->ret = (uint64_t)(-2L);
+        unsigned long rlen = my_strlen(rules[i].src_name);
+        if ((int)rlen == namlen && my_strncmp(name, rules[i].src_name, rlen) == 0) {
+            args->skip_origin = 1;
+            args->ret = 0;
             return;
         }
     }
+}
+
+static void before_filldir64(hook_fargs6_t *args, void *udata)
+{
+    check_filldir(args);
+}
+
+static void before_filldir(hook_fargs6_t *args, void *udata)
+{
+    check_filldir(args);
+}
+
+static long hide_ctl0(const char *args, char *out_msg, int outlen)
+{
+    if (!args) return -1;
+
+    char kw_clear[] = "clear";
+    char kw_off[] = "off";
+    char kw_on[] = "on";
+
+    if (my_strcmp(args, kw_clear) == 0) {
+        memset(rules, 0, sizeof(rules));
+        rule_count = 0;
+        if (out_msg && outlen > 10) {
+            char msg[] = "cleared\n";
+            compat_copy_to_user(out_msg, msg, 9);
+        }
+        return 0;
+    }
+    if (my_strcmp(args, kw_off) == 0) {
+        hide_enabled = 0;
+        return 0;
+    }
+    if (my_strcmp(args, kw_on) == 0) {
+        hide_enabled = 1;
+        return 0;
+    }
+
+    char line[MAX_PATH_LEN + 32];
+    unsigned long i = 0, j = 0;
+    while (1) {
+        char c = args[i];
+        if (c == '\n' || c == 0) {
+            line[j] = 0;
+            if (j > 0) {
+                add_single_rule(line);
+            }
+            j = 0;
+            if (c == 0) break;
+        } else if (j + 1 < sizeof(line)) {
+            line[j++] = c;
+        }
+        i++;
+    }
+
+    if (out_msg && outlen > 16) {
+        char msg[] = "ok\n";
+        compat_copy_to_user(out_msg, msg, 4);
+    }
+    return 0;
 }
 
 static long hide_init(const char *args, const char *event, void *reserved)
 {
     memset(rules, 0, sizeof(rules));
 
-    char r1[] = "noroot";
-    char r2[] = "/data/ggga/fsff.apk hide";
-    char r3[] = "/data/ggga hide";
-    add_single_rule(r1);
-    add_single_rule(r2);
-    add_single_rule(r3);
+    char sym_fd64[] = "filldir64";
+    char sym_fd[]   = "filldir";
 
-    char sym_ext4[] = "ext4_lookup";
-    orig_ext4_lookup = (void *)kallsyms_lookup_name(sym_ext4);
-    if (orig_ext4_lookup) {
-        hook_wrap(orig_ext4_lookup, 3, 0, after_ext4_lookup, 0);
+    orig_filldir64 = (void *)kallsyms_lookup_name(sym_fd64);
+    if (orig_filldir64) {
+        hook_wrap(orig_filldir64, 6, before_filldir64, 0, 0);
+    }
+
+    orig_filldir = (void *)kallsyms_lookup_name(sym_fd);
+    if (orig_filldir) {
+        hook_wrap(orig_filldir, 6, before_filldir, 0, 0);
     }
 
     return 0;
@@ -204,11 +251,15 @@ static long hide_init(const char *args, const char *event, void *reserved)
 
 static long hide_exit(void *reserved)
 {
-    if (orig_ext4_lookup) {
-        hook_unwrap(orig_ext4_lookup, 0, after_ext4_lookup);
+    if (orig_filldir64) {
+        hook_unwrap(orig_filldir64, before_filldir64, 0);
+    }
+    if (orig_filldir) {
+        hook_unwrap(orig_filldir, before_filldir, 0);
     }
     return 0;
 }
 
 KPM_INIT(hide_init);
+KPM_CTL0(hide_ctl0);
 KPM_EXIT(hide_exit);
