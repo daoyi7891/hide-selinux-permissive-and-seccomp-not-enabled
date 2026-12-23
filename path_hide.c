@@ -8,17 +8,17 @@
 #include <linux/sched.h>
 
 KPM_NAME("path_hide_redirect");
-KPM_VERSION("2.3.0");
+KPM_VERSION("2.4.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("github-daoyi7891");
-KPM_DESCRIPTION("Safe Hide/Redirect files & dirs (open/stat/filldir64)");
+KPM_DESCRIPTION("Hide/redirect files & dirs (open/stat/filldir64)");
 
 #define MAX_RULES 32
 #define MAX_PATH_LEN 160
 
 struct hide_rule {
     int active;
-    int is_redirect; // 0 = 彻底隐藏, 1 = 重定向
+    int is_redirect;
     char src_path[MAX_PATH_LEN];
     char src_dir[MAX_PATH_LEN];
     char src_name[96];
@@ -141,11 +141,15 @@ static void add_single_rule(const char *line)
     p1[j] = 0;
     if (j > 1 && p1[j - 1] == '/') p1[j - 1] = 0;
 
-    if (my_strcmp(p1, "root") == 0) {
+    char kw_root[] = "root";
+    char kw_noroot[] = "noroot";
+    char kw_hide[] = "hide";
+
+    if (my_strcmp(p1, kw_root) == 0) {
         hide_for_root = 1;
         return;
     }
-    if (my_strcmp(p1, "noroot") == 0) {
+    if (my_strcmp(p1, kw_noroot) == 0) {
         hide_for_root = 0;
         return;
     }
@@ -157,7 +161,7 @@ static void add_single_rule(const char *line)
     }
     op[j] = 0;
 
-    if (my_strcmp(op, "hide") != 0 || p1[0] != '/') return;
+    if (my_strcmp(op, kw_hide) != 0 || p1[0] != '/') return;
 
     while (line[i] == ' ' || line[i] == '\t') i++;
     j = 0;
@@ -209,7 +213,6 @@ static void add_single_rule(const char *line)
 }
 
 // 1. 挂钩 do_filp_open
-static char fake_hidden_path[] = "/__kpm_hidden_nonexistent__";
 static char redirect_pool[8][MAX_PATH_LEN];
 static unsigned int pool_idx = 0;
 
@@ -232,11 +235,14 @@ static void before_do_filp_open(hook_fargs3_t *args, void *udata)
         if (my_strcmp(orig_name, rules[i].src_path) == 0 ||
             (my_strncmp(orig_name, rules[i].src_path, slen) == 0 && orig_name[slen] == '/')) {
             args->local.data0 = (uint64_t)orig_name;
+            unsigned int idx = (pool_idx++) & 7;
+            char *buf = redirect_pool[idx];
+
             if (!rules[i].is_redirect) {
-                *name_field = fake_hidden_path;
+                char fake[] = "/__kpm_hidden_nonexistent__";
+                my_strcpy(buf, fake, MAX_PATH_LEN);
+                *name_field = buf;
             } else {
-                unsigned int idx = (__sync_fetch_and_add(&pool_idx, 1)) & 7;
-                char *buf = redirect_pool[idx];
                 unsigned long dlen = my_strlen(rules[i].dst_path);
                 my_strcpy(buf, rules[i].dst_path, MAX_PATH_LEN);
                 if (orig_name[slen] == '/' && dlen + 1 < MAX_PATH_LEN) {
@@ -305,8 +311,7 @@ static void after_vfs_statx(hook_fargs5_t *args, void *udata)
     }
 }
 
-// 3. 安全挂钩 filldir64(struct dir_context *ctx, const char *name, int namlen, loff_t offset, u64 ino, unsigned int d_type)
-// 零内存拷贝直接跳过隐藏条目，让文件/文件夹从目录列表中彻底消失
+// 3. 安全挂钩 filldir64
 static void before_filldir64(hook_fargs6_t *args, void *udata)
 {
     const char *name = (const char *)args->arg1;
@@ -322,7 +327,7 @@ static void before_filldir64(hook_fargs6_t *args, void *udata)
         unsigned long rlen = my_strlen(rules[i].src_name);
         if ((int)rlen == namlen && my_strncmp(name, rules[i].src_name, rlen) == 0) {
             args->ret = 0;
-            args->skip_origin = 1; // 直接跳过 filldir64，不把该文件填入目录列表
+            args->skip_origin = 1;
             return;
         }
     }
@@ -333,7 +338,8 @@ static long hide_ctl0(const char *args, char *out_msg, int outlen)
 {
     if (!args) return -1;
 
-    if (my_strcmp(args, "clear") == 0) {
+    char kw_clear[] = "clear";
+    if (my_strcmp(args, kw_clear) == 0) {
         memset(rules, 0, sizeof(rules));
         rule_count = 0;
         if (out_msg && outlen > 10) {
@@ -344,7 +350,7 @@ static long hide_ctl0(const char *args, char *out_msg, int outlen)
     }
 
     char line[MAX_PATH_LEN * 2 + 16];
-unsigned long i = 0, j = 0;
+    unsigned long i = 0, j = 0;
 while (1) {
 char c = args[i];
 if (c == '\n' || c == 0) {
