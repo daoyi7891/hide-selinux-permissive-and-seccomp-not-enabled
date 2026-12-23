@@ -1,4 +1,4 @@
-name: Build MT6762 KPM Official Way
+name: Build MT6762 KPM Modules
 
 on:
   push:
@@ -22,29 +22,35 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/bmax121/KernelPatch.git
 
-      - name: Build official demo & hide_se_scp
+      - name: Build KPM modules
         run: |
           mkdir -p out
           export TARGET_COMPILE=aarch64-linux-gnu-
 
-          echo "=== 官方 hello.c 源码参考 ==="
-          cat KernelPatch/kpms/demo-hello/hello.c
+          # 1. 如果仓库中有 hide_se_scp.c，则自动编译
+          if [ -f hide_se_scp.c ]; then
+            cp hide_se_scp.c KernelPatch/kpms/demo-hello/hello.c
+            make -C KernelPatch/kpms/demo-hello
+            cp KernelPatch/kpms/demo-hello/hello.kpm out/hide_se_scp.kpm
+            make -C KernelPatch/kpms/demo-hello clean
+          fi
 
-          make -C KernelPatch/kpms/demo-hello
-          cp KernelPatch/kpms/demo-hello/hello.kpm out/official_demo.kpm
-          make -C KernelPatch/kpms/demo-hello clean
+          # 2. 如果仓库中有 path_hide.c，则自动编译
+          if [ -f path_hide.c ]; then
+            cp path_hide.c KernelPatch/kpms/demo-hello/hello.c
+            make -C KernelPatch/kpms/demo-hello
+            cp KernelPatch/kpms/demo-hello/hello.kpm out/path_hide.kpm
+            make -C KernelPatch/kpms/demo-hello clean
+          fi
 
-          cp hide_se_scp.c KernelPatch/kpms/demo-hello/hello.c
-          make -C KernelPatch/kpms/demo-hello
-          cp KernelPatch/kpms/demo-hello/hello.kpm out/hide_se_scp.kpm
-
-          echo "=== 对比官方与自编的未定义符号 ==="
-          aarch64-linux-gnu-readelf -sW out/official_demo.kpm | grep UND || true
-          echo "---"
-          aarch64-linux-gnu-readelf -sW out/hide_se_scp.kpm | grep UND || true
+          echo "=== 检查产物未定义符号 ==="
+          for f in out/*.kpm; do
+            echo "--- $f ---"
+            aarch64-linux-gnu-readelf -sW "$f" | grep UND || true
+          done
 
       - name: Upload KPM Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: kpm-builds
+          name: mt6762-kpm-modules
           path: out/*.kpm
