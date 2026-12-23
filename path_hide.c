@@ -8,10 +8,10 @@
 #include <linux/sched.h>
 
 KPM_NAME("path_hide_redirect");
-KPM_VERSION("12.0.0");
+KPM_VERSION("13.0.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("github-daoyi7891");
-KPM_DESCRIPTION("Crash-free ext4_lookup hide without KPM_CTL0");
+KPM_DESCRIPTION("After-hook only safe ext4_lookup hide for MT6762");
 
 #define MAX_RULES 32
 #define MAX_PATH_LEN 256
@@ -161,7 +161,8 @@ static void add_single_rule(const char *line)
     extract_name(p1, rules[slot].src_name);
 }
 
-static void before_ext4_lookup(hook_fargs3_t *args, void *udata)
+// 仅使用 after 回调（不使用 skip_origin），与 hide_se_scp.kpm 完全相同的安全机制
+static void after_ext4_lookup(hook_fargs3_t *args, void *udata)
 {
     unsigned long dentry_addr = (unsigned long)args->arg1;
     if (!dentry_addr || rule_count == 0 || !should_apply_hide()) return;
@@ -174,7 +175,7 @@ static void before_ext4_lookup(hook_fargs3_t *args, void *udata)
     for (i = 0; i < MAX_RULES; i++) {
         if (!rules[i].active) continue;
         if (my_strcmp(name, rules[i].src_name) == 0) {
-            args->skip_origin = 1;
+            // 仅将返回值修改为 ERR_PTR(-ENOENT)，不破坏内核栈帧
             args->ret = (uint64_t)(-2L);
             return;
         }
@@ -185,7 +186,6 @@ static long hide_init(const char *args, const char *event, void *reserved)
 {
     memset(rules, 0, sizeof(rules));
 
-    // 默认预设测试规则（也可直接在这里写死你的固定隐藏路径，编译进模块免手动输入）
     char r1[] = "noroot";
     char r2[] = "/data/ggga/fsff.apk hide";
     char r3[] = "/data/ggga hide";
@@ -196,7 +196,7 @@ static long hide_init(const char *args, const char *event, void *reserved)
     char sym_ext4[] = "ext4_lookup";
     orig_ext4_lookup = (void *)kallsyms_lookup_name(sym_ext4);
     if (orig_ext4_lookup) {
-        hook_wrap(orig_ext4_lookup, 3, before_ext4_lookup, 0, 0);
+        hook_wrap(orig_ext4_lookup, 3, 0, after_ext4_lookup, 0);
     }
 
     return 0;
@@ -205,7 +205,7 @@ static long hide_init(const char *args, const char *event, void *reserved)
 static long hide_exit(void *reserved)
 {
     if (orig_ext4_lookup) {
-        hook_unwrap(orig_ext4_lookup, before_ext4_lookup, 0);
+        hook_unwrap(orig_ext4_lookup, 0, after_ext4_lookup);
     }
     return 0;
 }
