@@ -3,18 +3,24 @@
 #include <linux/printk.h>
 #include <kallsyms.h>
 #include <hook.h>
+#include <syscall.h>
 #include <kputils.h>
 #include <linux/cred.h>
 #include <linux/sched.h>
 
 KPM_NAME("path_hide_redirect");
-KPM_VERSION("4.0.0");
+KPM_VERSION("5.1.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("github-daoyi7891");
-KPM_DESCRIPTION("Zero-struct-offset safe path hide and redirect");
+KPM_DESCRIPTION("Atomic syscall hook (openat/newfstatat/faccessat) hide & redirect");
 
 #define MAX_RULES 32
 #define MAX_PATH_LEN 256
+
+// ARM64 Linux 标准系统调用号
+#define SYS_FACCESSAT_NR 48
+#define SYS_OPENAT_NR    56
+#define SYS_NEWFSTATAT_NR 79
 
 struct hide_rule {
     int active;
@@ -28,7 +34,9 @@ static struct hide_rule rules[MAX_RULES];
 static int rule_count = 0;
 static int hide_for_root = 0;
 
-static void *orig_do_sys_open = 0;
+static int hooked_openat = 0;
+static int hooked_faccessat = 0;
+static int hooked_newfstatat = 0;
 
 typedef unsigned long (*copy_from_user_t)(void *to, const void *from, unsigned long n);
 static copy_from_user_t kf_copy_from_user = 0;
@@ -207,16 +215,13 @@ static void add_single_rule(const char *line)
     }
 }
 
-// 挂钩 do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
-// 不触碰任何内核内部结构体，仅通过安全的 copy_from_user / copy_to_user 操作用户态路径
-static void before_do_sys_open(hook_fargs4_t *args, void *udata)
+// 统一处理 openat / faccessat / newfstatat 的第 2 个参数 (const char __user *filename)
+static void handle_path_syscall(hook_fargs4_t *args)
 {
-    const char *ufilename = (const char *)args->arg1;
-    args->local.data0 = 0;
+    if (rule_count == 0 || !should_apply_hide() || !kf_copy_from_user) return;
 
-    if (!ufilename || rule_count == 0 || !should_apply_hide() || !kf_copy_from_user) {
-        return;
-    }
+    const char *ufilename = (const char *)syscall_argn(args, 1);
+    if (!ufilename) return;
 
     char kpath[MAX_PATH_LEN];
     memset(kpath, 0, MAX_PATH_LEN);
@@ -232,10 +237,9 @@ static void before_do_sys_open(hook_fargs4_t *args, void *udata)
         if (my_strcmp(kpath, rules[i].src_path) == 0 ||
             (my_strncmp(kpath, rules[i].src_path, slen) == 0 && kpath[slen] == '/')) {
             if (!rules[i].is_redirect) {
-                // 彻底隐藏：在 after 回调中直接把返回值改为 -2 (-ENOENT)
-                args->local.data0 = 1;
+                args->skip_origin = 1;
+                args->ret = -2; // -ENOENT
             } else {
-                // 重定向：当目标路径长度 <= 原路径长度时，原地改写用户态路径缓冲
                 unsigned long dlen = my_strlen(rules[i].dst_path);
                 if (dlen <= slen) {
                     char patched[MAX_PATH_LEN];
@@ -245,8 +249,8 @@ static void before_do_sys_open(hook_fargs4_t *args, void *udata)
                     }
                     compat_copy_to_user((void *)ufilename, patched, my_strlen(patched) + 1);
                 } else {
-                    // 若目标路径更长，直接拦截返回不存在，避免越界覆盖用户内存
-                    args->local.data0 = 1;
+                    args->skip_origin = 1;
+                    args->ret = -2;
                 }
             }
             break;
@@ -254,11 +258,19 @@ static void before_do_sys_open(hook_fargs4_t *args, void *udata)
     }
 }
 
-static void after_do_sys_open(hook_fargs4_t *args, void *udata)
+static void before_openat(hook_fargs4_t *args, void *udata)
 {
-    if (args->local.data0 == 1) {
-        args->ret = -2; // -ENOENT (文件或目录不存在)
-    }
+    handle_path_syscall(args);
+}
+
+static void before_faccessat(hook_fargs4_t *args, void *udata)
+{
+    handle_path_syscall(args);
+}
+
+static void before_newfstatat(hook_fargs4_t *args, void *udata)
+{
+    handle_path_syscall(args);
 }
 
 static long hide_ctl0(const char *args, char *out_msg, int outlen)
@@ -311,16 +323,20 @@ static long hide_init(const char *args, const char *event, void *reserved)
 
     char sym_cfu1[] = "__arch_copy_from_user";
     char sym_cfu2[] = "_copy_from_user";
-    char sym_open[] = "do_sys_open";
 
     kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name(sym_cfu1);
     if (!kf_copy_from_user) {
         kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name(sym_cfu2);
     }
 
-    orig_do_sys_open = (void *)kallsyms_lookup_name(sym_open);
-    if (orig_do_sys_open) {
-        hook_wrap(orig_do_sys_open, 4, before_do_sys_open, after_do_sys_open, 0);
+    if (hook_syscalln(SYS_OPENAT_NR, 4, before_openat, 0, 0) == HOOK_NO_ERR) {
+        hooked_openat = 1;
+    }
+    if (hook_syscalln(SYS_FACCESSAT_NR, 4, before_faccessat, 0, 0) == HOOK_NO_ERR) {
+        hooked_faccessat = 1;
+    }
+    if (hook_syscalln(SYS_NEWFSTATAT_NR, 4, before_newfstatat, 0, 0) == HOOK_NO_ERR) {
+        hooked_newfstatat = 1;
     }
 
     if (args && args[0]) {
@@ -332,8 +348,17 @@ static long hide_init(const char *args, const char *event, void *reserved)
 
 static long hide_exit(void *reserved)
 {
-    if (orig_do_sys_open) {
-        hook_unwrap(orig_do_sys_open, before_do_sys_open, after_do_sys_open);
+    if (hooked_openat) {
+        unhook_syscalln(SYS_OPENAT_NR, before_openat, 0);
+        hooked_openat = 0;
+    }
+    if (hooked_faccessat) {
+        unhook_syscalln(SYS_FACCESSAT_NR, before_faccessat, 0);
+        hooked_faccessat = 0;
+    }
+    if (hooked_newfstatat) {
+        unhook_syscalln(SYS_NEWFSTATAT_NR, before_newfstatat, 0);
+        hooked_newfstatat = 0;
     }
     return 0;
 }
