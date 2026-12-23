@@ -9,7 +9,7 @@
 #include <linux/sched.h>
 
 KPM_NAME("path_hide_redirect");
-KPM_VERSION("7.0.0");
+KPM_VERSION("7.1.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("github-daoyi7891");
 KPM_DESCRIPTION("Pure syscall table hook (zero inline hook) for MT6762");
@@ -214,7 +214,6 @@ static void add_single_rule(const char *line)
     }
 }
 
-// 纯系统调用表原子拦截：只读取路径并跳过执行，绝不写入用户态只读页，也绝不修改内核代码
 static void handle_hide_syscall(hook_fargs4_t *args)
 {
     if (rule_count == 0 || !should_apply_hide() || !kf_copy_from_user) return;
@@ -239,7 +238,6 @@ static void handle_hide_syscall(hook_fargs4_t *args)
                 args->skip_origin = 1;
                 args->ret = -2; // -ENOENT
             } else {
-                // 使用 KernelPatch 官方安全的用户栈拷贝函数 copy_to_user_stack 写入重定向路径
                 char patched[MAX_PATH_LEN];
                 unsigned long dlen = my_strlen(rules[i].dst_path);
                 my_strcpy(patched, rules[i].dst_path, MAX_PATH_LEN);
@@ -248,7 +246,12 @@ static void handle_hide_syscall(hook_fargs4_t *args)
                 }
                 void *ustack_ptr = copy_to_user_stack(patched, my_strlen(patched) + 1);
                 if (ustack_ptr && (long)ustack_ptr > 0) {
-                    syscall_argn(args, 1) = (uint64_t)ustack_ptr;
+                    // 使用 set_syscall_argn 或直接赋值 args->arg1（兼容 KernelPatch hook_syscalln 包装层）
+                    if (has_syscall_wrapper) {
+                        ((struct pt_regs *)args->arg0)->regs[1] = (uint64_t)ustack_ptr;
+                    } else {
+                        args->arg1 = (uint64_t)ustack_ptr;
+                    }
                 } else {
                     args->skip_origin = 1;
                     args->ret = -2;
@@ -366,4 +369,3 @@ static long hide_exit(void *reserved)
 
 KPM_INIT(hide_init);
 KPM_CTL0(hide_ctl0);
-KPM_EXIT(hide_exit);
