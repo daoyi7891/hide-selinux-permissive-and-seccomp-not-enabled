@@ -8,10 +8,10 @@
 #include <linux/sched.h>
 
 KPM_NAME("path_hide_redirect");
-KPM_VERSION("11.0.0");
+KPM_VERSION("12.0.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("github-daoyi7891");
-KPM_DESCRIPTION("Safe ext4_lookup driver-level path hide for MT6762");
+KPM_DESCRIPTION("Crash-free ext4_lookup hide without KPM_CTL0");
 
 #define MAX_RULES 32
 #define MAX_PATH_LEN 256
@@ -22,7 +22,6 @@ struct hide_rule {
     char src_name[96];
 };
 
-// ARM64 Linux 4.19 struct qstr 标准布局 (位于 struct dentry 偏移 0x20 处)
 struct my_qstr {
     unsigned long hash_len;
     const char *name;
@@ -162,13 +161,11 @@ static void add_single_rule(const char *line)
     extract_name(p1, rules[slot].src_name);
 }
 
-// 挂钩 ext4_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 static void before_ext4_lookup(hook_fargs3_t *args, void *udata)
 {
     unsigned long dentry_addr = (unsigned long)args->arg1;
     if (!dentry_addr || rule_count == 0 || !should_apply_hide()) return;
 
-    // 4.19 ARM64 struct dentry 中 d_name (struct qstr) 位于偏移 0x20
     struct my_qstr *qname = (struct my_qstr *)(dentry_addr + 0x20);
     const char *name = qname->name;
     if (!name || (unsigned long)name < 0xffffff8000000000UL) return;
@@ -177,7 +174,6 @@ static void before_ext4_lookup(hook_fargs3_t *args, void *udata)
     for (i = 0; i < MAX_RULES; i++) {
         if (!rules[i].active) continue;
         if (my_strcmp(name, rules[i].src_name) == 0) {
-            // 返回 ERR_PTR(-ENOENT) 即 (void *)-2，让 ext4 驱动直接报告文件不存在
             args->skip_origin = 1;
             args->ret = (uint64_t)(-2L);
             return;
@@ -185,53 +181,17 @@ static void before_ext4_lookup(hook_fargs3_t *args, void *udata)
     }
 }
 
-static long hide_ctl0(const char *args, char *out_msg, int outlen)
-{
-    if (!args) return -1;
-
-    char kw_clear[] = "clear";
-    if (my_strcmp(args, kw_clear) == 0) {
-        memset(rules, 0, sizeof(rules));
-        rule_count = 0;
-        if (out_msg && outlen > 10) {
-            char msg[] = "cleared\n";
-            compat_copy_to_user(out_msg, msg, 9);
-        }
-        return 0;
-    }
-
-    char line[MAX_PATH_LEN + 32];
-    unsigned long i = 0, j = 0;
-    while (1) {
-        char c = args[i];
-        if (c == '\n' || c == 0) {
-            line[j] = 0;
-            if (j > 0) {
-                add_single_rule(line);
-            }
-            j = 0;
-            if (c == 0) break;
-        } else if (j + 1 < sizeof(line)) {
-            line[j++] = c;
-        }
-        i++;
-    }
-
-    if (out_msg && outlen > 24) {
-        if (hide_for_root) {
-            char msg[] = "ok (mode: root)\n";
-            compat_copy_to_user(out_msg, msg, 17);
-        } else {
-            char msg[] = "ok (mode: noroot)\n";
-            compat_copy_to_user(out_msg, msg, 19);
-        }
-    }
-    return 0;
-}
-
 static long hide_init(const char *args, const char *event, void *reserved)
 {
     memset(rules, 0, sizeof(rules));
+
+    // 默认预设测试规则（也可直接在这里写死你的固定隐藏路径，编译进模块免手动输入）
+    char r1[] = "noroot";
+    char r2[] = "/data/ggga/fsff.apk hide";
+    char r3[] = "/data/ggga hide";
+    add_single_rule(r1);
+    add_single_rule(r2);
+    add_single_rule(r3);
 
     char sym_ext4[] = "ext4_lookup";
     orig_ext4_lookup = (void *)kallsyms_lookup_name(sym_ext4);
@@ -251,5 +211,4 @@ static long hide_exit(void *reserved)
 }
 
 KPM_INIT(hide_init);
-KPM_CTL0(hide_ctl0);
 KPM_EXIT(hide_exit);
