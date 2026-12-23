@@ -8,10 +8,10 @@
 #include <linux/sched.h>
 
 KPM_NAME("path_hide_redirect");
-KPM_VERSION("3.1.0");
+KPM_VERSION("4.0.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("github-daoyi7891");
-KPM_DESCRIPTION("Safe single-hook path hide and cross-path redirect");
+KPM_DESCRIPTION("Zero-struct-offset safe path hide and redirect");
 
 #define MAX_RULES 32
 #define MAX_PATH_LEN 256
@@ -28,7 +28,10 @@ static struct hide_rule rules[MAX_RULES];
 static int rule_count = 0;
 static int hide_for_root = 0;
 
-static void *orig_do_filp_open = 0;
+static void *orig_do_sys_open = 0;
+
+typedef unsigned long (*copy_from_user_t)(void *to, const void *from, unsigned long n);
+static copy_from_user_t kf_copy_from_user = 0;
 
 void *memset(void *s, int c, unsigned long n)
 {
@@ -188,7 +191,6 @@ static void add_single_rule(const char *line)
 
     if (p2[0] != 0) {
         rules[slot].is_redirect = 1;
-        // 支持 "路径文件 hide 路径文件"（以 '/' 开头直接采用完整路径）以及同目录文件名简写
         if (p2[0] != '/') {
             unsigned long dlen = my_strlen(rules[slot].src_dir);
             my_strcpy(rules[slot].dst_path, rules[slot].src_dir, MAX_PATH_LEN);
@@ -205,56 +207,57 @@ static void add_single_rule(const char *line)
     }
 }
 
-static char redirect_pool[8][MAX_PATH_LEN];
-static unsigned int pool_idx = 0;
-
-static void before_do_filp_open(hook_fargs3_t *args, void *udata)
+// 挂钩 do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
+// 不触碰任何内核内部结构体，仅通过安全的 copy_from_user / copy_to_user 操作用户态路径
+static void before_do_sys_open(hook_fargs4_t *args, void *udata)
 {
-    void *pathname = (void *)args->arg1;
+    const char *ufilename = (const char *)args->arg1;
     args->local.data0 = 0;
 
-    if (!pathname || rule_count == 0 || !should_apply_hide()) return;
+    if (!ufilename || rule_count == 0 || !should_apply_hide() || !kf_copy_from_user) {
+        return;
+    }
 
-    const char **name_field = (const char **)pathname;
-    const char *orig_name = *name_field;
-    if (!orig_name || orig_name[0] != '/') return;
+    char kpath[MAX_PATH_LEN];
+    memset(kpath, 0, MAX_PATH_LEN);
+    if (kf_copy_from_user(kpath, ufilename, MAX_PATH_LEN - 1) != 0) {
+        if (kpath[0] != '/') return;
+    }
 
     int i;
     for (i = 0; i < MAX_RULES; i++) {
         if (!rules[i].active) continue;
 
         unsigned long slen = my_strlen(rules[i].src_path);
-        if (my_strcmp(orig_name, rules[i].src_path) == 0 ||
-            (my_strncmp(orig_name, rules[i].src_path, slen) == 0 && orig_name[slen] == '/')) {
-            args->local.data0 = (uint64_t)orig_name;
-            unsigned int idx = (pool_idx++) & 7;
-            char *buf = redirect_pool[idx];
-
+        if (my_strcmp(kpath, rules[i].src_path) == 0 ||
+            (my_strncmp(kpath, rules[i].src_path, slen) == 0 && kpath[slen] == '/')) {
             if (!rules[i].is_redirect) {
-                char fake[] = "/__kpm_hidden_nonexistent__";
-                my_strcpy(buf, fake, MAX_PATH_LEN);
-                *name_field = buf;
+                // 彻底隐藏：在 after 回调中直接把返回值改为 -2 (-ENOENT)
+                args->local.data0 = 1;
             } else {
+                // 重定向：当目标路径长度 <= 原路径长度时，原地改写用户态路径缓冲
                 unsigned long dlen = my_strlen(rules[i].dst_path);
-                my_strcpy(buf, rules[i].dst_path, MAX_PATH_LEN);
-                if (orig_name[slen] == '/' && dlen + 1 < MAX_PATH_LEN) {
-                    my_strcpy(buf + dlen, orig_name + slen, MAX_PATH_LEN - dlen);
+                if (dlen <= slen) {
+                    char patched[MAX_PATH_LEN];
+                    my_strcpy(patched, rules[i].dst_path, MAX_PATH_LEN);
+                    if (kpath[slen] == '/') {
+                        my_strcpy(patched + dlen, kpath + slen, MAX_PATH_LEN - dlen);
+                    }
+                    compat_copy_to_user((void *)ufilename, patched, my_strlen(patched) + 1);
+                } else {
+                    // 若目标路径更长，直接拦截返回不存在，避免越界覆盖用户内存
+                    args->local.data0 = 1;
                 }
-                *name_field = buf;
             }
             break;
         }
     }
 }
 
-static void after_do_filp_open(hook_fargs3_t *args, void *udata)
+static void after_do_sys_open(hook_fargs4_t *args, void *udata)
 {
-    if (args->local.data0) {
-        void *pathname = (void *)args->arg1;
-        if (pathname) {
-            const char **name_field = (const char **)pathname;
-            *name_field = (const char *)args->local.data0;
-        }
+    if (args->local.data0 == 1) {
+        args->ret = -2; // -ENOENT (文件或目录不存在)
     }
 }
 
@@ -306,10 +309,18 @@ static long hide_init(const char *args, const char *event, void *reserved)
 {
     memset(rules, 0, sizeof(rules));
 
-    char sym_open[] = "do_filp_open";
-    orig_do_filp_open = (void *)kallsyms_lookup_name(sym_open);
-    if (orig_do_filp_open) {
-        hook_wrap(orig_do_filp_open, 3, before_do_filp_open, after_do_filp_open, 0);
+    char sym_cfu1[] = "__arch_copy_from_user";
+    char sym_cfu2[] = "_copy_from_user";
+    char sym_open[] = "do_sys_open";
+
+    kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name(sym_cfu1);
+    if (!kf_copy_from_user) {
+        kf_copy_from_user = (copy_from_user_t)kallsyms_lookup_name(sym_cfu2);
+    }
+
+    orig_do_sys_open = (void *)kallsyms_lookup_name(sym_open);
+    if (orig_do_sys_open) {
+        hook_wrap(orig_do_sys_open, 4, before_do_sys_open, after_do_sys_open, 0);
     }
 
     if (args && args[0]) {
@@ -321,8 +332,8 @@ static long hide_init(const char *args, const char *event, void *reserved)
 
 static long hide_exit(void *reserved)
 {
-    if (orig_do_filp_open) {
-        hook_unwrap(orig_do_filp_open, before_do_filp_open, after_do_filp_open);
+    if (orig_do_sys_open) {
+        hook_unwrap(orig_do_sys_open, before_do_sys_open, after_do_sys_open);
     }
     return 0;
 }
